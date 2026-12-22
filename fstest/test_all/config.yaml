@@ -213,6 +213,11 @@ backends:
    fastlist: true
    ignoretests:
      - cmd/gitannex
+ - backend:  "googlecloudstorage"
+   remote:   "TestGoogleCloudStorage,parallel_upload:"
+   fastlist: true
+   ignoretests:
+     - cmd/gitannex
  - backend:  "googlephotos"
    remote:   "TestGooglePhotos:"
    tests:

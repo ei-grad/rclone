@@ -60,15 +60,17 @@ func TestDisableHTTP2(t *testing.T) {
 	}
 }
 
+var chunkedUploadConfig = fstests.ChunkedUploadConfig{
+	MinChunkSize:  googleapi.MinUploadChunkSize,
+	CeilChunkSize: fstests.NextMultipleOf(googleapi.MinUploadChunkSize),
+}
+
 // TestIntegration runs integration tests against the remote
 func TestIntegration(t *testing.T) {
 	fstests.Run(t, &fstests.Opt{
-		RemoteName: "TestGoogleCloudStorage:",
-		NilObject:  (*googlecloudstorage.Object)(nil),
-		ChunkedUpload: fstests.ChunkedUploadConfig{
-			MinChunkSize:  googleapi.MinUploadChunkSize,
-			CeilChunkSize: fstests.NextMultipleOf(googleapi.MinUploadChunkSize),
-		},
+		RemoteName:    "TestGoogleCloudStorage:",
+		NilObject:     (*googlecloudstorage.Object)(nil),
+		ChunkedUpload: chunkedUploadConfig,
 	})
 }
 
@@ -83,5 +85,21 @@ func TestIntegration2(t *testing.T) {
 		ExtraConfig: []fstests.ExtraConfigItem{
 			{Name: name, Key: "directory_markers", Value: "true"},
 		},
+		ChunkedUpload: chunkedUploadConfig,
+	})
+}
+
+func TestIntegration3(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	name := "TestGoogleCloudStorage"
+	fstests.Run(t, &fstests.Opt{
+		RemoteName: name + ":",
+		NilObject:  (*googlecloudstorage.Object)(nil),
+		ExtraConfig: []fstests.ExtraConfigItem{
+			{Name: name, Key: "parallel_upload", Value: "true"},
+		},
+		ChunkedUpload: chunkedUploadConfig,
 	})
 }

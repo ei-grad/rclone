@@ -341,6 +341,32 @@ files, but one chunk is buffered in memory per upload in progress.
 Set to "off" to stream each file in a single request without buffering
 it. If this fails the file has to be uploaded again from the start.`,
 		}, {
+			Name:     "parallel_upload",
+			Default:  false,
+			Advanced: true,
+			Help: `Use parallel composite uploads for multi-thread transfers.
+
+This uploads a file as up to 32 temporary objects at once, then composes
+them into the final object and deletes them. The temporary objects have
+names starting with ".rclone-" and are made in the same directory as the
+file. Use --multi-thread-streams, --multi-thread-chunk-size and
+--multi-thread-cutoff to tune it. Up to --gcs-chunk-size of memory is
+used per stream.
+
+Before using this note that
+
+- Objects uploaded like this have no MD5 hash, so rclone can't check them
+  with --checksum. The CRC32C of each part is checked on upload.
+- It needs permission to create, read and delete objects.
+- The temporary objects cost extra operations, and can be left behind if
+  rclone is killed.
+- Buckets with a retention policy or default hold won't let rclone delete
+  the temporary objects, and buckets with soft delete charge for them
+  until they expire.
+- Deleting the temporary objects incurs early deletion charges if they are
+  Nearline, Coldline or Archive. This is ignored if storage_class is set to
+  one of these, but don't use it if they are the default for the bucket.`,
+		}, {
 			Name:     "directory_markers",
 			Default:  false,
 			Advanced: true,
@@ -428,6 +454,7 @@ type Options struct {
 	StorageClass              string               `config:"storage_class"`
 	DisableHTTP2              bool                 `config:"disable_http2"`
 	ChunkSize                 fs.SizeSuffix        `config:"chunk_size"`
+	ParallelUpload            bool                 `config:"parallel_upload"`
 	NoCheckBucket             bool                 `config:"no_check_bucket"`
 	Decompress                bool                 `config:"decompress"`
 	Endpoint                  string               `config:"endpoint"`
@@ -662,6 +689,18 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		BucketBased:       true,
 		BucketBasedRootOK: true,
 	}).Fill(ctx, f)
+	if opt.ParallelUpload {
+		switch opt.StorageClass {
+		case "NEARLINE", "COLDLINE", "ARCHIVE":
+			fs.Logf(f, "Ignoring parallel_upload as deleting its temporary objects incurs early deletion charges with storage class %s", opt.StorageClass)
+			opt.ParallelUpload = false
+		}
+	}
+	if opt.ParallelUpload {
+		f.features.ChunkWriterDoesntSeek = true
+	} else {
+		f.features.OpenChunkWriter = nil
+	}
 	if opt.DirectoryMarkers {
 		f.features.CanHaveEmptyDirectories = true
 	}
@@ -1495,16 +1534,15 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	return res.Body, nil
 }
 
-// Update the object with the contents of the io.Reader, modTime and size
-//
-// The new object may have been created if an error is returned
-func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
+// prepareUpload makes the parent directory of o if needed and returns the
+// metadata to upload it with.
+func (o *Object) prepareUpload(ctx context.Context, src fs.ObjectInfo, options ...fs.OpenOption) (*storage.Object, error) {
 	bucket, bucketPath := o.split()
 	// Create parent dir/bucket if not saving directory marker
 	if !strings.HasSuffix(o.remote, "/") {
-		err = o.fs.mkdirParent(ctx, o.remote)
+		err := o.fs.mkdirParent(ctx, o.remote)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	modTime := src.ModTime(ctx)
@@ -1548,9 +1586,20 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			}
 		}
 	}
+	return &object, nil
+}
+
+// Update the object with the contents of the io.Reader, modTime and size
+//
+// The new object may have been created if an error is returned
+func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
+	object, err := o.prepareUpload(ctx, src, options...)
+	if err != nil {
+		return err
+	}
 	var newObject *storage.Object
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
-		insertObject := o.fs.svc.Objects.Insert(bucket, &object).Media(in, o.fs.mediaOptions("")...).Name(object.Name)
+		insertObject := o.fs.svc.Objects.Insert(object.Bucket, object).Media(in, o.fs.mediaOptions("")...).Name(object.Name)
 		if !o.fs.opt.BucketPolicyOnly {
 			insertObject.PredefinedAcl(o.fs.opt.ObjectACL)
 		}
@@ -1590,11 +1639,12 @@ func (o *Object) MimeType(ctx context.Context) string {
 
 // Check the interfaces are satisfied
 var (
-	_ fs.Fs          = &Fs{}
-	_ fs.Copier      = &Fs{}
-	_ fs.PutStreamer = &Fs{}
-	_ fs.ListRer     = &Fs{}
-	_ fs.ListPer     = &Fs{}
-	_ fs.Object      = &Object{}
-	_ fs.MimeTyper   = &Object{}
+	_ fs.Fs              = &Fs{}
+	_ fs.Copier          = &Fs{}
+	_ fs.PutStreamer     = &Fs{}
+	_ fs.ListRer         = &Fs{}
+	_ fs.ListPer         = &Fs{}
+	_ fs.OpenChunkWriter = &Fs{}
+	_ fs.Object          = &Object{}
+	_ fs.MimeTyper       = &Object{}
 )
