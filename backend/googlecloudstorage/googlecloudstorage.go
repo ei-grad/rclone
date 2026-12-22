@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -316,6 +317,38 @@ Docs: https://cloud.google.com/storage/docs/bucket-policy-only
 				Help:  "Durable reduced availability storage class",
 			}},
 		}, {
+			Name:     "disable_http2",
+			Default:  true,
+			Advanced: true,
+			Help: `Disable HTTP/2 for Google Cloud Storage.
+
+HTTP/1.1 lets parallel transfers use separate TCP connections, which
+can improve throughput for large objects.`,
+		}, {
+			Name:     "parallel_upload",
+			Default:  false,
+			Advanced: true,
+			Help: `Use parallel composite uploads for multi-thread transfers.
+
+Uploads up to 32 temporary objects in the destination bucket, then
+composes them in order. Composite objects have no MD5 hash. Temporary
+objects incur additional operations and may incur storage charges or
+remain in the bucket after interruptions, retention policies or failed
+deletes. Requires permission to create, read and delete temporary objects.
+Use --multi-thread-streams and --multi-thread-chunk-size to tune uploads.`,
+		}, {
+			Name:     "chunk_size",
+			Default:  fs.SizeSuffix(0),
+			Advanced: true,
+			Help: `Chunk size for resumable uploads.
+
+The default (0) uses 64 MiB for files of at least 256 MiB and 16 MiB
+for smaller files and streams of unknown size. Larger chunks reduce
+round trips but require one chunk of memory per concurrent upload.
+
+Use a multiple of 256 KiB, or "off" to stream a single request without
+chunk retries. A failed single request requires restarting the upload.`,
+		}, {
 			Name:     "directory_markers",
 			Default:  false,
 			Advanced: true,
@@ -401,6 +434,9 @@ type Options struct {
 	BucketPolicyOnly          bool                 `config:"bucket_policy_only"`
 	Location                  string               `config:"location"`
 	StorageClass              string               `config:"storage_class"`
+	ChunkSize                 fs.SizeSuffix        `config:"chunk_size"`
+	ParallelUpload            bool                 `config:"parallel_upload"`
+	DisableHTTP2              bool                 `config:"disable_http2"`
 	NoCheckBucket             bool                 `config:"no_check_bucket"`
 	Decompress                bool                 `config:"decompress"`
 	Endpoint                  string               `config:"endpoint"`
@@ -540,6 +576,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		return nil, err
 	}
+	if opt.ChunkSize != -1 && (opt.ChunkSize < 0 || opt.ChunkSize > math.MaxInt || opt.ChunkSize%googleapi.MinUploadChunkSize != 0) {
+		return nil, fmt.Errorf("invalid chunk size %s: use a multiple of 256 KiB, 0 or off", opt.ChunkSize)
+	}
 	if opt.ObjectACL == "" {
 		opt.ObjectACL = "private"
 	}
@@ -555,6 +594,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		}
 		opt.ServiceAccountCredentials = string(loadedCreds)
 	}
+	if opt.DisableHTTP2 {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.DisableHTTP2 = true
+	}
 	if opt.Anonymous {
 		oAuthClient = fshttp.NewClient(ctx)
 	} else if opt.ServiceAccountCredentials != "" {
@@ -563,18 +607,17 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("failed configuring Google Cloud Storage Service Account: %w", err)
 		}
 	} else if opt.EnvAuth {
-		oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+		oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 		}
 	} else if opt.AccessToken != "" {
 		ts := oauth2.Token{AccessToken: opt.AccessToken}
-		oAuthClient = oauth2.NewClient(ctx, oauth2.StaticTokenSource(&ts))
+		oAuthClient = oauth2.NewClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), oauth2.StaticTokenSource(&ts))
 	} else {
 		oAuthClient, _, err = oauthutil.NewClient(ctx, name, m, storageConfig)
 		if err != nil {
-			ctx := context.Background()
-			oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+			oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 			if err != nil {
 				return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 			}
@@ -595,6 +638,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		BucketBased:       true,
 		BucketBasedRootOK: true,
 	}).Fill(ctx, f)
+	if !opt.ParallelUpload {
+		f.features.OpenChunkWriter = nil
+	} else {
+		f.features.ChunkWriterDoesntSeek = true
+	}
 	if opt.DirectoryMarkers {
 		f.features.CanHaveEmptyDirectories = true
 	}
@@ -1428,16 +1476,12 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	return res.Body, nil
 }
 
-// Update the object with the contents of the io.Reader, modTime and size
-//
-// The new object may have been created if an error is returned
-func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
+func (o *Object) uploadObject(ctx context.Context, src fs.ObjectInfo, options ...fs.OpenOption) (*storage.Object, error) {
 	bucket, bucketPath := o.split()
 	// Create parent dir/bucket if not saving directory marker
 	if !strings.HasSuffix(o.remote, "/") {
-		err = o.fs.mkdirParent(ctx, o.remote)
-		if err != nil {
-			return err
+		if err := o.fs.mkdirParent(ctx, o.remote); err != nil {
+			return nil, err
 		}
 	}
 	modTime := src.ModTime(ctx)
@@ -1481,9 +1525,30 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			}
 		}
 	}
+	return &object, nil
+}
+
+// Update the object with the contents of the io.Reader, modTime and size
+//
+// The new object may have been created if an error is returned
+func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
+	object, err := o.uploadObject(ctx, src, options...)
+	if err != nil {
+		return err
+	}
+	chunkSize := int(o.fs.opt.ChunkSize)
+	switch chunkSize {
+	case -1:
+		chunkSize = 0
+	case 0:
+		chunkSize = googleapi.DefaultUploadChunkSize
+		if src.Size() >= 256<<20 {
+			chunkSize = 64 << 20
+		}
+	}
 	var newObject *storage.Object
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
-		insertObject := o.fs.svc.Objects.Insert(bucket, &object).Media(in, googleapi.ContentType("")).Name(object.Name)
+		insertObject := o.fs.svc.Objects.Insert(object.Bucket, object).Media(in, googleapi.ContentType(""), googleapi.ChunkSize(chunkSize)).Name(object.Name)
 		if !o.fs.opt.BucketPolicyOnly {
 			insertObject.PredefinedAcl(o.fs.opt.ObjectACL)
 		}
