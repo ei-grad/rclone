@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -58,6 +59,8 @@ const (
 	metaMtimeGsutil             = "goog-reserved-file-mtime" // key used by GSUtil to store mtime in metadata
 	listChunks                  = 1000                       // chunk size to read directory listings
 	minSleep                    = 10 * time.Millisecond
+	chunkSizeOff                = fs.SizeSuffix(-1) // chunk_size to upload in a single request
+	defaultChunkRetryDeadline   = 32 * time.Second  // time the SDK retries a chunk for by default
 )
 
 var (
@@ -324,6 +327,20 @@ Docs: https://cloud.google.com/storage/docs/bucket-policy-only
 HTTP/1.1 lets parallel transfers use separate TCP connections, which
 can improve throughput for large objects.`,
 		}, {
+			Name:     "chunk_size",
+			Default:  fs.SizeSuffix(googleapi.DefaultUploadChunkSize),
+			Advanced: true,
+			Help: `Chunk size for resumable uploads.
+
+Must be a multiple of 256 KiB. Files bigger than this are uploaded in
+chunks of this size, and a chunk which fails is retried on its own.
+
+Larger chunks reduce round trips, so can speed up uploads of large
+files, but one chunk is buffered in memory per upload in progress.
+
+Set to "off" to stream each file in a single request without buffering
+it. If this fails the file has to be uploaded again from the start.`,
+		}, {
 			Name:     "directory_markers",
 			Default:  false,
 			Advanced: true,
@@ -410,6 +427,7 @@ type Options struct {
 	Location                  string               `config:"location"`
 	StorageClass              string               `config:"storage_class"`
 	DisableHTTP2              bool                 `config:"disable_http2"`
+	ChunkSize                 fs.SizeSuffix        `config:"chunk_size"`
 	NoCheckBucket             bool                 `config:"no_check_bucket"`
 	Decompress                bool                 `config:"decompress"`
 	Endpoint                  string               `config:"endpoint"`
@@ -533,6 +551,38 @@ func getServiceAccountClient(ctx context.Context, credentialsData []byte) (*http
 	return oauth2.NewClient(ctxWithSpecialClient, conf.TokenSource(ctxWithSpecialClient)), nil
 }
 
+func checkUploadChunkSize(cs fs.SizeSuffix) error {
+	if cs != chunkSizeOff && (cs <= 0 || cs > math.MaxInt || cs%googleapi.MinUploadChunkSize != 0) {
+		return fmt.Errorf("%s is not a multiple of %s or \"off\"", cs, fs.SizeSuffix(googleapi.MinUploadChunkSize))
+	}
+	return nil
+}
+
+func (f *Fs) setUploadChunkSize(cs fs.SizeSuffix) (old fs.SizeSuffix, err error) {
+	err = checkUploadChunkSize(cs)
+	if err == nil {
+		old, f.opt.ChunkSize = f.opt.ChunkSize, cs
+	}
+	return
+}
+
+// mediaOptions returns the options for uploading media of contentType in
+// chunks of --gcs-chunk-size.
+func (f *Fs) mediaOptions(contentType string) []googleapi.MediaOption {
+	chunkSize := int(f.opt.ChunkSize)
+	if f.opt.ChunkSize == chunkSizeOff {
+		chunkSize = 0
+	}
+	return []googleapi.MediaOption{
+		googleapi.ContentType(contentType),
+		googleapi.ChunkSize(chunkSize),
+		// The SDK doesn't retry a chunk which has taken longer than this.
+		// Its default suits its default chunk size, so give bigger chunks
+		// proportionally longer or they won't be retried on slow links.
+		googleapi.ChunkRetryDeadline(defaultChunkRetryDeadline * time.Duration(max(1, chunkSize/googleapi.DefaultUploadChunkSize))),
+	}
+}
+
 // setRoot changes the root of the Fs
 func (f *Fs) setRoot(root string) {
 	f.root = parsePath(root)
@@ -548,6 +598,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	err := configstruct.Set(m, opt)
 	if err != nil {
 		return nil, err
+	}
+	err = checkUploadChunkSize(opt.ChunkSize)
+	if err != nil {
+		return nil, fmt.Errorf("gcs: chunk size: %w", err)
 	}
 	if opt.ObjectACL == "" {
 		opt.ObjectACL = "private"
@@ -1496,7 +1550,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 	var newObject *storage.Object
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
-		insertObject := o.fs.svc.Objects.Insert(bucket, &object).Media(in, googleapi.ContentType("")).Name(object.Name)
+		insertObject := o.fs.svc.Objects.Insert(bucket, &object).Media(in, o.fs.mediaOptions("")...).Name(object.Name)
 		if !o.fs.opt.BucketPolicyOnly {
 			insertObject.PredefinedAcl(o.fs.opt.ObjectACL)
 		}

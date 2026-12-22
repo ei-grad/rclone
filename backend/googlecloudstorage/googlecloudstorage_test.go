@@ -13,6 +13,7 @@ import (
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/googleapi"
 )
 
 func TestDisableHTTP2(t *testing.T) {
@@ -64,6 +65,10 @@ func TestIntegration(t *testing.T) {
 	fstests.Run(t, &fstests.Opt{
 		RemoteName: "TestGoogleCloudStorage:",
 		NilObject:  (*googlecloudstorage.Object)(nil),
+		ChunkedUpload: fstests.ChunkedUploadConfig{
+			MinChunkSize:  googleapi.MinUploadChunkSize,
+			CeilChunkSize: fstests.NextMultipleOf(googleapi.MinUploadChunkSize),
+		},
 	})
 }
 
