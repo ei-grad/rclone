@@ -316,6 +316,14 @@ Docs: https://cloud.google.com/storage/docs/bucket-policy-only
 				Help:  "Durable reduced availability storage class",
 			}},
 		}, {
+			Name:     "disable_http2",
+			Default:  true,
+			Advanced: true,
+			Help: `Disable HTTP/2 for Google Cloud Storage.
+
+HTTP/1.1 lets parallel transfers use separate TCP connections, which
+can improve throughput for large objects.`,
+		}, {
 			Name:     "directory_markers",
 			Default:  false,
 			Advanced: true,
@@ -401,6 +409,7 @@ type Options struct {
 	BucketPolicyOnly          bool                 `config:"bucket_policy_only"`
 	Location                  string               `config:"location"`
 	StorageClass              string               `config:"storage_class"`
+	DisableHTTP2              bool                 `config:"disable_http2"`
 	NoCheckBucket             bool                 `config:"no_check_bucket"`
 	Decompress                bool                 `config:"decompress"`
 	Endpoint                  string               `config:"endpoint"`
@@ -555,6 +564,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		}
 		opt.ServiceAccountCredentials = string(loadedCreds)
 	}
+	if opt.DisableHTTP2 {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.DisableHTTP2 = true
+	}
 	if opt.Anonymous {
 		oAuthClient = fshttp.NewClient(ctx)
 	} else if opt.ServiceAccountCredentials != "" {
@@ -563,18 +577,17 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("failed configuring Google Cloud Storage Service Account: %w", err)
 		}
 	} else if opt.EnvAuth {
-		oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+		oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 		}
 	} else if opt.AccessToken != "" {
 		ts := oauth2.Token{AccessToken: opt.AccessToken}
-		oAuthClient = oauth2.NewClient(ctx, oauth2.StaticTokenSource(&ts))
+		oAuthClient = oauth2.NewClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), oauth2.StaticTokenSource(&ts))
 	} else {
 		oAuthClient, _, err = oauthutil.NewClient(ctx, name, m, storageConfig)
 		if err != nil {
-			ctx := context.Background()
-			oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+			oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 			if err != nil {
 				return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 			}
