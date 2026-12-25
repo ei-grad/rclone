@@ -79,6 +79,13 @@ https://example.org/foo/bar.json,local/path/bar.json
 https://example.org/qux/baz.json,another/local/directory/qux.json
 |||
 
+For large downloads to local files, set |--multi-thread-streams| explicitly
+to a value above 1 to request parallel byte ranges within each file.
+The server must advertise byte ranges and supply a strong ETag and length.
+Files below |--multi-thread-cutoff| or no larger than one
+|--multi-thread-chunk-size| use a single stream. With |--urls|, the stream
+count applies to each of the |--transfers| concurrent files.
+
 ### Troubleshooting
 
 If you can't get |rclone copyurl| to work then here are some things you can try:

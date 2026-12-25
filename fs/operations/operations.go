@@ -13,6 +13,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -1935,8 +1936,72 @@ func RcatSize(ctx context.Context, fdst fs.Fs, dstFileName string, in io.ReadClo
 	return obj, nil
 }
 
+// urlObject exposes a single HTTP representation to the normal ranged copy path.
+type urlObject struct {
+	*object.StaticObjectInfo
+	client *http.Client
+	req    *http.Request
+	etag   string
+}
+
+// Open requests a byte range of the original representation, including on retries.
+func (o *urlObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	req := o.req.Clone(ctx)
+	req.Header.Set("If-Match", o.etag)
+	req.Header.Set("Accept-Encoding", "identity")
+	fs.FixRangeOption(options, o.Size())
+	var span *fs.RangeOption
+	for _, option := range options {
+		if r, ok := option.(*fs.RangeOption); ok {
+			span = r
+			req.Header.Set(r.Header())
+		}
+	}
+	resp, err := o.client.Do(req)
+	if err != nil {
+		// Transport errors can include the full signed URL.
+		if e, ok := err.(*url.Error); ok {
+			err = e.Err
+		}
+		return nil, err
+	}
+	fail := func(err error) (io.ReadCloser, error) {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusOK && span != nil {
+		return fail(fs.ErrorRangeIgnored)
+	}
+	if resp.Header.Get("ETag") != o.etag || resp.Header.Get("Content-Encoding") != "" {
+		return fail(errors.New("copyurl: representation changed during download"))
+	}
+	if span == nil {
+		if resp.StatusCode != http.StatusOK || resp.ContentLength != o.Size() {
+			return fail(fmt.Errorf("copyurl: unexpected full response: %s", resp.Status))
+		}
+	} else {
+		want := fmt.Sprintf("bytes %d-%d/%d", span.Start, span.End, o.Size())
+		if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != want ||
+			resp.ContentLength != span.End-span.Start+1 {
+			return fail(fmt.Errorf("copyurl: expected %s, got %s with Content-Range %q", want, resp.Status, resp.Header.Get("Content-Range")))
+		}
+	}
+	return resp.Body, nil
+}
+
+// SetModTime returns an error because URL sources are read-only.
+func (o *urlObject) SetModTime(context.Context, time.Time) error { return fs.ErrorCantSetModTime }
+
+// Update returns an error because URL sources are read-only.
+func (o *urlObject) Update(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) error {
+	return fs.ErrorNotImplemented
+}
+
+// Remove returns an error because URL sources are read-only.
+func (o *urlObject) Remove(context.Context) error { return fs.ErrorNotImplemented }
+
 // copyURLFunc is called from CopyURLFn
-type copyURLFunc func(ctx context.Context, dstFileName string, in io.ReadCloser, size int64, modTime time.Time) (err error)
+type copyURLFunc func(ctx context.Context, dstFileName string, resp *http.Response, client *http.Client, modTime time.Time) (err error)
 
 // copyURLFn copies the data from the url to the function supplied
 func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename, dstFileNameFromHeader bool, fn copyURLFunc) (err error) {
@@ -1952,7 +2017,7 @@ func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename
 	if err != nil {
 		return err
 	}
-	defer fs.CheckClose(resp.Body, &err)
+	defer func() { fs.CheckClose(resp.Body, &err) }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("CopyURL failed: %s", resp.Status)
 	}
@@ -1968,7 +2033,7 @@ func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename
 				return fmt.Errorf("CopyURL failed: filename not found in the Content-Disposition header")
 			}
 			fs.DebugfCtx(ctx, headerFilename, "filename found in Content-Disposition header.")
-			return fn(ctx, headerFilename, resp.Body, resp.ContentLength, modTime)
+			return fn(ctx, headerFilename, resp, client, modTime)
 		}
 
 		dstFileName = path.Base(resp.Request.URL.Path)
@@ -1977,19 +2042,41 @@ func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename
 		}
 		fs.DebugfCtx(ctx, dstFileName, "File name found in url")
 	}
-	return fn(ctx, dstFileName, resp.Body, resp.ContentLength, modTime)
+	return fn(ctx, dstFileName, resp, client, modTime)
 }
 
 // CopyURL copies the data from the url to (fdst, dstFileName)
 func CopyURL(ctx context.Context, fdst fs.Fs, dstFileName string, url string, autoFilename, dstFileNameFromHeader bool, noClobber bool) (dst fs.Object, err error) {
-	err = copyURLFn(ctx, dstFileName, url, autoFilename, dstFileNameFromHeader, func(ctx context.Context, dstFileName string, in io.ReadCloser, size int64, modTime time.Time) (err error) {
+	err = copyURLFn(ctx, dstFileName, url, autoFilename, dstFileNameFromHeader, func(ctx context.Context, dstFileName string, resp *http.Response, client *http.Client, modTime time.Time) (err error) {
 		if noClobber {
 			_, err = fdst.NewObject(ctx, dstFileName)
 			if err == nil {
 				return errors.New("CopyURL failed: file already exist")
 			}
 		}
-		dst, err = RcatSize(ctx, fdst, dstFileName, in, size, modTime, nil)
+		// A signed GET may not allow HEAD. Use the first GET as the probe
+		// and keep its body as the fallback for non-range servers.
+		ci := fs.GetConfig(ctx)
+		etag := resp.Header.Get("ETag")
+		if ci.MultiThreadSet && fdst.Features().IsLocal && resp.StatusCode == http.StatusOK &&
+			resp.ContentLength > int64(ci.MultiThreadChunkSize) && !resp.Uncompressed &&
+			resp.Header.Get("Content-Encoding") == "" && resp.Request.Header.Get("Range") == "" &&
+			strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes") &&
+			strings.HasPrefix(etag, `"`) && strings.HasSuffix(etag, `"`) {
+			src := &urlObject{
+				StaticObjectInfo: object.NewStaticObjectInfo(dstFileName, modTime, resp.ContentLength, true, nil, object.MemoryFs),
+				client:           client,
+				req:              resp.Request,
+				etag:             etag,
+			}
+			if doMultiThreadCopy(ctx, fdst, src) {
+				_ = resp.Body.Close()
+				resp.Body = http.NoBody
+				dst, err = Copy(ctx, fdst, nil, dstFileName, src)
+				return err
+			}
+		}
+		dst, err = RcatSize(ctx, fdst, dstFileName, resp.Body, resp.ContentLength, modTime, nil)
 		return err
 	})
 	return dst, err
@@ -1997,8 +2084,8 @@ func CopyURL(ctx context.Context, fdst fs.Fs, dstFileName string, url string, au
 
 // CopyURLToWriter copies the data from the url to the io.Writer supplied
 func CopyURLToWriter(ctx context.Context, url string, out io.Writer) (err error) {
-	return copyURLFn(ctx, "", url, false, false, func(ctx context.Context, dstFileName string, in io.ReadCloser, size int64, modTime time.Time) (err error) {
-		_, err = io.Copy(out, in)
+	return copyURLFn(ctx, "", url, false, false, func(ctx context.Context, dstFileName string, resp *http.Response, client *http.Client, modTime time.Time) (err error) {
+		_, err = io.Copy(out, resp.Body)
 		return err
 	})
 }

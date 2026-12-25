@@ -30,6 +30,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -907,6 +908,76 @@ func TestRmdirsWithFilter(t *testing.T) {
 		},
 		fs.GetModifyWindow(ctx, r.Fremote),
 	)
+}
+
+func TestCopyURLRanges(t *testing.T) {
+	const payload = "0123456789abcdefXYZ"
+	for _, mode := range []string{"parallel", "unsupported", "ignored", "wrong-range", "changed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.MultiThreadSet = true
+			ci.MultiThreadStreams = 2
+			ci.MultiThreadCutoff = 1
+			ci.MultiThreadChunkSize = 8
+			ci.LowLevelRetries = 1
+			dir := t.TempDir()
+			dst, err := fs.NewFs(ctx, dir)
+			require.NoError(t, err)
+			var ranges atomic.Int32
+			concurrent := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "GET", r.Method)
+				assert.Equal(t, "signature=example", r.URL.RawQuery)
+				w.Header().Set("ETag", `"v1"`)
+				if mode == "unsupported" {
+					assert.Empty(t, r.Header.Get("Range"))
+					_, _ = io.WriteString(w, payload)
+					return
+				}
+				if r.Header.Get("Range") != "" {
+					assert.Equal(t, `"v1"`, r.Header.Get("If-Match"))
+					n := ranges.Add(1)
+					switch mode {
+					case "parallel":
+						if n == 2 {
+							close(concurrent)
+						}
+						select {
+						case <-concurrent:
+						case <-time.After(5 * time.Second):
+							t.Error("range requests did not overlap")
+						}
+					case "ignored":
+						r.Header.Del("Range")
+					case "wrong-range":
+						w.Header().Set("Content-Range", "bytes 1-8/20")
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.WriteString(w, "badchunk")
+						return
+					case "changed":
+						w.Header().Set("ETag", `"v2"`)
+						r.Header.Del("If-Match")
+					}
+				}
+				http.ServeContent(w, r, "model", t1, strings.NewReader(payload))
+			}))
+			defer server.Close()
+
+			_, err = operations.CopyURL(ctx, dst, "model", server.URL+"?signature=example", false, false, false)
+			if mode == "wrong-range" || mode == "changed" {
+				require.Error(t, err)
+				assert.NoFileExists(t, dir+"/model")
+				return
+			}
+			require.NoError(t, err)
+			data, err := os.ReadFile(dir + "/model")
+			require.NoError(t, err)
+			assert.Equal(t, payload, string(data))
+			if mode == "parallel" || mode == "ignored" {
+				assert.GreaterOrEqual(t, ranges.Load(), int32(1))
+			}
+		})
+	}
 }
 
 func TestCopyURL(t *testing.T) {
