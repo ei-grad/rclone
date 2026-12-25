@@ -29,7 +29,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -907,6 +909,176 @@ func TestRmdirsWithFilter(t *testing.T) {
 		},
 		fs.GetModifyWindow(ctx, r.Fremote),
 	)
+}
+
+func TestCopyURLRanges(t *testing.T) {
+	const payload = "0123456789abcdefXYZ"
+	for _, mode := range []string{"parallel", "unsupported", "ignored", "wrong-range", "changed", "throttled", "forbidden"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.MultiThreadSet = true
+			ci.MultiThreadStreams = 2
+			ci.MultiThreadCutoff = 1
+			ci.MultiThreadChunkSize = 8
+			ci.LowLevelRetries = 2
+			ci.NameTransform = []string{"all,uppercase"} // should be ignored
+			dir := t.TempDir()
+			dst, err := fs.NewFs(ctx, dir)
+			require.NoError(t, err)
+			var ranges atomic.Int32
+			concurrent := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "GET", r.Method)
+				assert.Equal(t, "signature=example", r.URL.RawQuery)
+				w.Header().Set("ETag", `"v1"`)
+				if mode == "unsupported" {
+					assert.Empty(t, r.Header.Get("Range"))
+					_, _ = io.WriteString(w, payload)
+					return
+				}
+				if r.Header.Get("Range") != "" {
+					assert.Equal(t, `"v1"`, r.Header.Get("If-Match"))
+					n := ranges.Add(1)
+					switch mode {
+					case "parallel":
+						if n == 2 {
+							close(concurrent)
+						}
+						select {
+						case <-concurrent:
+						case <-time.After(5 * time.Second):
+							t.Error("range requests did not overlap")
+						}
+					case "ignored":
+						r.Header.Del("Range")
+					case "wrong-range":
+						w.Header().Set("Content-Range", "bytes 1-8/20")
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.WriteString(w, "badchunk")
+						return
+					case "changed":
+						w.Header().Set("ETag", `"v2"`)
+						r.Header.Del("If-Match")
+					case "throttled":
+						if n == 1 {
+							w.Header().Del("ETag")
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					case "forbidden":
+						w.Header().Del("ETag")
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+				}
+				http.ServeContent(w, r, "model", t1, strings.NewReader(payload))
+			}))
+			defer server.Close()
+
+			_, err = operations.CopyURL(ctx, dst, "model", server.URL+"?signature=example", false, false, false)
+			if wantErr := map[string]string{
+				"wrong-range": "Content-Range",
+				"changed":     "representation changed",
+				"forbidden":   "403 Forbidden",
+			}[mode]; wantErr != "" {
+				require.ErrorContains(t, err, wantErr)
+				assert.NoFileExists(t, dir+"/model")
+				return
+			}
+			require.NoError(t, err)
+			data, err := os.ReadFile(dir + "/model")
+			require.NoError(t, err)
+			assert.Equal(t, payload, string(data))
+			if mode == "parallel" || mode == "ignored" {
+				assert.GreaterOrEqual(t, ranges.Load(), int32(1))
+			}
+			if mode == "throttled" {
+				assert.Equal(t, int32(4), ranges.Load(), "should only retry the range which failed")
+			}
+		})
+	}
+}
+
+// Check ranges are read from the URL redirected to until it expires
+func TestCopyURLRangesRedirect(t *testing.T) {
+	const payload = "0123456789abcdefXYZ"
+	const uses = 3 // of a signed URL before it expires
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.MultiThreadSet = true
+	ci.MultiThreadStreams = 2
+	ci.MultiThreadCutoff = 1
+	ci.MultiThreadChunkSize = 4
+	ci.Cookie = true
+	var redirects, expired atomic.Int32
+	var signatures [10]atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/model" {
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "1"})
+			http.Redirect(w, r, fmt.Sprintf("/signed?signature=%d", redirects.Add(1)), http.StatusFound)
+			return
+		}
+		assert.Equal(t, []string{"session=1"}, r.Header["Cookie"])
+		n, err := strconv.Atoi(r.URL.Query().Get("signature"))
+		assert.NoError(t, err)
+		if signatures[n].Add(1) > uses {
+			expired.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "model", t1, strings.NewReader(payload))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	dst, err := fs.NewFs(ctx, dir)
+	require.NoError(t, err)
+
+	_, err = operations.CopyURL(ctx, dst, "model", server.URL+"/model", false, false, false)
+	require.NoError(t, err)
+	data, err := os.ReadFile(dir + "/model")
+	require.NoError(t, err)
+	assert.Equal(t, payload, string(data))
+	// There are 5 ranges, and the first signature is also used to probe
+	assert.GreaterOrEqual(t, expired.Load(), int32(1))
+	assert.GreaterOrEqual(t, redirects.Load(), int32(2))
+	assert.LessOrEqual(t, redirects.Load(), int32(3), "should reuse the URL redirected to")
+}
+
+// Check ranges use HTTP/1.1 even if the server supports HTTP/2
+func TestCopyURLRangesHTTP2(t *testing.T) {
+	// Closing an httptest server sets up HTTP/2 on http.DefaultTransport.
+	// The transports rclone copies from it can't use HTTP/2 after that, so
+	// give them an unused one to copy.
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = oldTransport.(*http.Transport).Clone()
+	defer func() { http.DefaultTransport = oldTransport }()
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.MultiThreadSet = true
+	ci.MultiThreadStreams = 2
+	ci.MultiThreadCutoff = 1
+	ci.MultiThreadChunkSize = 8
+	ci.InsecureSkipVerify = true
+	var ranges atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			assert.Equal(t, "HTTP/2.0", r.Proto)
+		} else {
+			assert.Equal(t, "HTTP/1.1", r.Proto)
+			ranges.Add(1)
+		}
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(w, r, "model", t1, strings.NewReader("0123456789abcdefXYZ"))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	dst, err := fs.NewFs(ctx, t.TempDir())
+	require.NoError(t, err)
+
+	_, err = operations.CopyURL(ctx, dst, "model", server.URL, false, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, int32(3), ranges.Load())
 }
 
 func TestCopyURL(t *testing.T) {
